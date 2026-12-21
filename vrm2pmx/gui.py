@@ -40,7 +40,8 @@ from .i18n import LANGUAGES, normalize_language, translate
 from .i18n_diagnostics import translate_diagnostic
 from .convert import ConvertOptions, Converter
 from .validate import validate
-from .vrm import VRM
+from .batch import available_name, folder_key, model_name_for_file as _model_name_for_file, vrm_meta as _vrm_meta
+from .reverse import convert_pmx
 from . import widgets as W
 from .widgets import ProgressLine, RoundButton, RoundedBox, RoundEntry, Segmented, Slider, Stepper, Toggle
 
@@ -64,6 +65,8 @@ DEFAULTS = {
     "preset": "universal",       # universal / final
     "softness": 0.75,
     "jp_names": False,
+    "auto_morphs": True,
+    "experimental_reverse": False,
     "adjustment_bones": False,
     "adjustment_x": -20.0,
     "adjustment_y": 0.0,
@@ -184,38 +187,6 @@ def _settings_path() -> str:
     return os.path.join(root, "VRM2PMX", "settings.json")
 
 
-def _sanitize_model_name(name: str, fallback: str) -> str:
-    name = (name or "").strip()
-    name = "".join(c for c in name if c not in '\\/:*?"<>|').strip()
-    return name or fallback
-
-
-def _vrm_meta(path: str) -> tuple[str, str]:
-    """(title, author) from the VRM meta; empty strings when unreadable."""
-    try:
-        meta = VRM(path).ext.get("meta", {})
-        return str(meta.get("title") or ""), str(meta.get("author") or "")
-    except Exception:  # noqa: BLE001
-        return "", ""
-
-
-def _model_name_for_file(path: str) -> str:
-    stem = os.path.splitext(os.path.basename(path))[0]
-    title, _ = _vrm_meta(path)
-    return _sanitize_model_name(title or stem, stem)
-
-
-def _find_available_model_name(base: str, root: str, used: set[str]) -> str:
-    if base not in used and not os.path.exists(os.path.join(root, base)):
-        return base
-    i = 1
-    while True:
-        candidate = f"{base}({i})"
-        if candidate not in used and not os.path.exists(os.path.join(root, candidate)):
-            return candidate
-        i += 1
-
-
 def _pick_font_family(root) -> str:
     have = set(tkfont.families(root))
     for fam in ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC",
@@ -305,6 +276,9 @@ class App(_TkBase):
         s.update(self._load_settings())
         self._language = normalize_language(s["language"])
         self.language = tk.StringVar(value=self._language)
+        self.experimental_reverse = tk.BooleanVar(value=s["experimental_reverse"])
+        self.auto_morphs = tk.BooleanVar(value=s["auto_morphs"])
+        self.vrm_author = tk.StringVar()
         self.title(self.app_title)
         try:
             self.iconbitmap(_asset_path("assets", "VRM2PMX.ico"))
@@ -346,13 +320,15 @@ class App(_TkBase):
         self.theme.trace_add("write", lambda *_: self.apply_theme())
         self.language.trace_add("write", lambda *_: self._change_language())
         self.apply_theme()
+        self.experimental_reverse.trace_add("write", self._reverse_changed)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
         self.after(3000, self._watch_system_theme)
 
     @property
     def app_title(self):
-        return f"{self.tr(APP_NAME)}  v{__version__}"
+        name = self.tr("VRM ⇄ PMX 转换器") if self.experimental_reverse.get() else self.tr(APP_NAME)
+        return f"{name}  v{__version__}"
 
     def tr(self, source: str, **values) -> str:
         # A plain Python attribute is safe to read from the conversion worker;
@@ -482,7 +458,8 @@ class App(_TkBase):
             tk.Label(top, image=self._logo, background=BG).pack(side="left", padx=(0, 12))
         except Exception:  # noqa: BLE001
             pass
-        tk.Label(top, text=self.tr(APP_NAME), font=self.f_title, foreground=TEXT, background=BG).pack(side="left")
+        self.app_name = tk.Label(top, font=self.f_title, foreground=TEXT, background=BG)
+        self.app_name.pack(side="left")
         tk.Label(top, text=f" v{__version__} ", font=self.f_small, foreground=ACCENT,
                  background=ACCENT_SOFT).pack(side="left", padx=(10, 0), pady=(4, 0))
         self.theme_segment = Segmented(top, self.theme,
@@ -600,8 +577,7 @@ class App(_TkBase):
             # recompute the visible text even when no width change is needed.
             for i, f in enumerate(self.files):
                 if self.tree.exists(str(i)):
-                    stem = os.path.splitext(os.path.basename(f["path"]))[0]
-                    self.tree.set(str(i), "title", self._fit("  " + (f["title"] or stem), "title"))
+                    self.tree.set(str(i), "title", self._row_title(f))
 
         self.tree.bind("<Configure>", fit_title_column)
         self.model_scroll_motion = _SmoothScroll(self.tree, lambda _first, _last:
@@ -622,8 +598,8 @@ class App(_TkBase):
         tk.Label(self.empty, text="＋", font=(self.f_title[0], 28), foreground=DISABLED,
                  background=CARD).pack()
         self._label(self.empty, self.tr('还没有模型'), "body").pack()
-        self._label(self.empty, self.tr('拖放 .vrm 文件到这里，或点击按钮添加') if TkinterDnD is not None
-                    else self.tr('点击按钮添加 .vrm 文件，或选择一个文件夹批量添加'), "muted").pack(pady=(4, 14))
+        self.empty_hint = self._label(self.empty, "", "muted")
+        self.empty_hint.pack(pady=(4, 14))
         RoundButton(self.empty, self.tr('＋ 添加模型'), self.add_files, kind="primary", font=self.f_base, padx=18,
                     pady=7, bg=CARD).pack()
         self._register_drop_area(holder)
@@ -682,8 +658,18 @@ class App(_TkBase):
         self.out_btn = RoundButton(row, self.tr('浏览'), self.pick_out, font=self.f_small, padx=12, pady=5, bg=CARD)
         self.out_btn.pack(side="left", padx=(8, 0))
 
-        # 模型
-        self._section(card, self.tr('模型'))
+        self._section(card, self.tr("实验性功能"))
+        self.reverse_toggle = Toggle(card, self.experimental_reverse, "PMX → VRM 0.x", font=self.f_base, bg=CARD)
+        self.reverse_toggle.pack(anchor="w")
+        self._label(card, self.tr("材质和物理为近似转换。"), "muted").pack(anchor="w", pady=(4, 0))
+        Tooltip(self.reverse_toggle, self.tr("关闭时从列表移除 PMX 项，保留磁盘上的所有文件。"))
+        self.author_row = tk.Frame(card, background=CARD)
+        self._label(self.author_row, self.tr("VRM 原作者")).pack(side="left", padx=(0, 8))
+        entry = RoundEntry(self.author_row, self.vrm_author, font=self.f_small, bg=CARD)
+        entry.pack(side="left", fill="x", expand=True)
+        Tooltip(entry, self.tr("适用于本批所有 PMX，留空写为 Unknown。请遵守原模型的使用许可。"))
+
+        self._section(card, self.tr("模型"))
         row = tk.Frame(card, background=CARD)
         row.pack(fill="x")
         self._label(row, self.tr('缩放倍数')).pack(side="left")
@@ -707,6 +693,10 @@ class App(_TkBase):
         self.pose_slider.pack(fill="x", pady=(4, 0))
         Tooltip(self.pose_slider, self.tr('VRM 是 T-pose（手臂平举），MMD 动作假设手臂下垂。默认 30°；0° 保持原姿势。'))
 
+        self.morph_toggle = Toggle(card, self.auto_morphs, self.tr("自动补全未登记形态键"),
+                                   font=self.f_base, bg=CARD)
+        self.morph_toggle.pack(anchor="w", pady=(10, 0))
+        Tooltip(self.morph_toggle, self.tr("导出 PMX 时补全形态键，并写出核对表。关闭后只导出已登记表情。"))
         tg_adjust = Toggle(card, self.adjustment_bones, self.tr('生成动作调整骨'), font=self.f_base, bg=CARD)
         tg_adjust.pack(anchor="w", pady=(12, 0))
         Tooltip(tg_adjust, self.tr('生成调整骨，方便在 MMD 中手动修正动作和穿模；关闭足 IK 时也可调整腿部旋转。'))
@@ -794,6 +784,8 @@ class App(_TkBase):
     def _sync(self):
         """Enable / disable the controls that depend on other choices."""
         self.language_segment.set_enabled(not self._busy)
+        self.reverse_toggle.set_enabled(not self._busy)
+        self.reset_all_button.configure_button(state="disabled" if self._busy else "normal")
         custom = self.out_mode.get() == "custom" and not self._busy
         self.out_entry.set_enabled(custom)
         self.out_btn.configure_button(state="normal" if custom else "disabled")
@@ -835,7 +827,8 @@ class App(_TkBase):
     def _collect_settings(self) -> dict:
         def num(var, default):
             try:
-                return float(var.get())
+                value = float(var.get())
+                return value if math.isfinite(value) else default
             except (tk.TclError, ValueError):
                 return default
         return {
@@ -843,6 +836,8 @@ class App(_TkBase):
             "scale": num(self.scale, DEFAULTS["scale"]), "pose": num(self.pose, DEFAULTS["pose"]),
             "physics": bool(self.physics.get()), "preset": self.preset.get(),
             "softness": num(self.softness, DEFAULTS["softness"]), "jp_names": bool(self.jp_names.get()),
+            "auto_morphs": bool(self.auto_morphs.get()),
+            "experimental_reverse": bool(self.experimental_reverse.get()),
             "adjustment_bones": bool(self.adjustment_bones.get()),
             "adjustment_x": num(self.adjustment_x, DEFAULTS["adjustment_x"]),
             "adjustment_y": num(self.adjustment_y, DEFAULTS["adjustment_y"]),
@@ -877,13 +872,27 @@ class App(_TkBase):
             pass
 
     def reset_settings(self):
+        if self._busy:
+            return
+        self.vrm_author.set("")
         for key, var in (("out_mode", self.out_mode), ("out_dir", self.out_dir), ("scale", self.scale),
                          ("pose", self.pose), ("physics", self.physics), ("preset", self.preset),
                          ("softness", self.softness), ("jp_names", self.jp_names),
+                         ("auto_morphs", self.auto_morphs), ("experimental_reverse", self.experimental_reverse),
                          ("adjustment_bones", self.adjustment_bones),
                          ("adjustment_x", self.adjustment_x), ("adjustment_y", self.adjustment_y),
                          ("adjustment_z", self.adjustment_z)):
             var.set(DEFAULTS[key])
+
+    def _reverse_changed(self, *_):
+        old = len(self.files)
+        if not self.experimental_reverse.get():
+            self.vrm_author.set("")
+            self.files = [f for f in self.files if not f["path"].lower().endswith(".pmx")]
+            self.tree.selection_remove(*self.tree.selection())
+        self._refresh()
+        if len(self.files) < old:
+            self.status.set(self.tr("已从列表移除 {n} 个 PMX，磁盘文件已保留", n=old - len(self.files)))
 
     def reset_adjustment_position(self):
         for axis in "xyz":
@@ -913,16 +922,21 @@ class App(_TkBase):
             paths = self.tk.splitlist(event.data)
         except tk.TclError:
             return REFUSE_DROP
-        self._add_paths([p for p in paths if os.path.isfile(p)])
-        return COPY
+        return COPY if self._add_paths([p for p in paths if os.path.isfile(p)]) else REFUSE_DROP
 
     def _add_paths(self, paths):
+        if self._busy:
+            return False
         known = {os.path.normcase(f["path"]) for f in self.files}
         new = []
+        blocked = 0
         for p in paths:
             p = os.path.abspath(p)
+            if p.lower().endswith(".pmx") and not self.experimental_reverse.get():
+                blocked += 1
+                continue
             key = os.path.normcase(p)
-            if key in known or not p.lower().endswith(".vrm"):
+            if key in known or not p.lower().endswith((".vrm", ".pmx")):
                 continue
             try:
                 size = os.path.getsize(p)
@@ -935,6 +949,9 @@ class App(_TkBase):
         self._refresh()
         if new:
             threading.Thread(target=self._read_meta, args=(new,), daemon=True).start()
+        if blocked:
+            self.status.set(self.tr("已忽略 {n} 个 PMX。请在「实验性功能」开启反转。", n=blocked))
+        return bool(new)
 
     def _read_meta(self, items):
         for it in items:
@@ -943,20 +960,24 @@ class App(_TkBase):
 
     def add_files(self):
         if not self._busy:
+            both = self.experimental_reverse.get()
             self._add_paths(filedialog.askopenfilenames(
-                title=self.tr('选择 VRM 模型'), filetypes=[(self.tr('VRM 模型'), "*.vrm"), (self.tr('所有文件'), "*.*")]))
+                title=self.tr("选择 VRM 或 PMX 模型") if both else self.tr("选择 VRM 模型"),
+                filetypes=[(self.tr("模型"), "*.vrm *.pmx" if both else "*.vrm"), (self.tr("所有文件"), "*.*")]))
 
     def add_folder(self):
         if self._busy:
             return
-        d = filedialog.askdirectory(title=self.tr('选择包含 VRM 模型的文件夹'))
+        both = self.experimental_reverse.get()
+        d = filedialog.askdirectory(title=self.tr("选择包含 VRM 或 PMX 模型的文件夹") if both else self.tr("选择包含 VRM 模型的文件夹"))
         if not d:
             return
         found = []
         for root, _dirs, names in os.walk(d):
-            found += [os.path.join(root, n) for n in sorted(names) if n.lower().endswith(".vrm")]
+            found += [os.path.join(root, n) for n in sorted(names) if n.lower().endswith((".vrm", ".pmx"))]
         if not found:
-            messagebox.showinfo(self.app_title, self.tr('这个文件夹里没有找到 .vrm 文件。'))
+            messagebox.showinfo(self.app_title, self.tr("未找到 .vrm 或 .pmx 文件。") if both else self.tr("未找到 .vrm 文件。"))
+            return
         self._add_paths(found)
 
     def remove_selected(self):
@@ -978,21 +999,39 @@ class App(_TkBase):
             self.out_dir.set(d)
             self.out_mode.set("custom")
 
-    def _refresh(self):
+    def _row_title(self, item):
+        prefix = "  "
+        if self.experimental_reverse.get():
+            prefix = "  → VRM   " if item["path"].lower().endswith(".pmx") else "  → PMX   "
+        stem = os.path.splitext(os.path.basename(item["path"]))[0]
+        return self._fit(prefix + (item["title"] or stem), "title")
+
+    def _refresh(self, *, update_status=True):
+        both = self.experimental_reverse.get()
         sel = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         for i, f in enumerate(self.files):
-            stem = os.path.splitext(os.path.basename(f["path"]))[0]
             size = f"{f['size'] / 1024 / 1024:.1f} MB" if f["size"] else "—"
             dot = {"wait": "○", "run": "◐", "ok": "●", "fail": "●", "skip": "○"}[f["status"]]
             self.tree.insert("", "end", iid=str(i), tags=(f["status"],),
-                             values=(self._fit("  " + (f["title"] or stem), "title"),
+                             values=(self._row_title(f),
                                      self._fit(f["author"] or "—", "author"), size,
                                      f"{dot} {self.tr(STATUS_TEXT[f['status']])}"))
         for i in sel:
             if self.tree.exists(i):
                 self.tree.selection_add(i)
         n = len(self.files)
+        reverse = sum(f["path"].lower().endswith(".pmx") for f in self.files)
+        self.app_name.configure(text=self.tr("VRM ⇄ PMX 转换器") if both else self.tr(APP_NAME))
+        self.title(self.app_title)
+        formats = self.tr(".vrm 或 .pmx") if both else ".vrm"
+        self.empty_hint.configure(text=self.tr("拖放 {formats} 文件到这里，或点击按钮添加", formats=formats)
+                                  if TkinterDnD is not None else self.tr("点击按钮添加 {formats} 文件", formats=formats))
+        self.morph_toggle.set_enabled(not self._busy and (not n or reverse < n))
+        if reverse and not self.author_row.winfo_manager():
+            self.author_row.pack(after=self.reverse_toggle, fill="x", pady=(8, 0))
+        elif not reverse:
+            self.author_row.pack_forget()
         if n:
             self.empty.place_forget()
         else:
@@ -1005,7 +1044,8 @@ class App(_TkBase):
         if not self._busy:
             self.go.configure_button(text=self.tr('开始转换  {p0}', p0=n) if n > 1 else self.tr('开始转换'),
                                      state="normal" if n else "disabled")
-            self.status.set(self.tr('{p0} 个模型，准备就绪', p0=n) if n else self.tr('添加模型后即可开始'))
+            if update_status:
+                self.status.set(self.tr('{p0} 个模型，准备就绪', p0=n) if n else self.tr('添加模型后即可开始'))
         self._show_path()
 
     def _fit(self, text: str, column: str) -> str:
@@ -1049,27 +1089,31 @@ class App(_TkBase):
             messagebox.showinfo(self.app_title, self.tr('请选择输出目录，或改为「源文件目录」。'))
             return
         try:
-            float(self.scale.get())
+            scale = float(self.scale.get())
+            if not math.isfinite(scale) or scale <= 0:
+                raise ValueError
         except (tk.TclError, ValueError):
-            messagebox.showwarning(self.app_title, self.tr('缩放倍数需要是数字。'))
+            messagebox.showwarning(self.app_title, self.tr("缩放倍数必须是大于 0 的有限数字。"))
             return
         opts = self._collect_settings()
+        opts["author"] = self.vrm_author.get().strip()
 
         jobs: list[tuple[int, str, str, str]] = []
-        used: set[str] = set()
+        used = {folder_key(os.path.dirname(f["path"])) for f in self.files}
         skipped: list[int] = []
         skip_existing = False
         for idx, f in enumerate(self.files):
             path = f["path"]
             base = _model_name_for_file(path)
             root = self._target_root(path)
-            next_name = _find_available_model_name(base, root, used)
-            if os.path.exists(os.path.join(root, base)):
+            next_name = available_name(base, root, used)
+            target = os.path.join(root, base)
+            if folder_key(target) not in used and os.path.isdir(target):
                 choice = ("skip" if skip_existing else
                           self._ask_conflict(base, os.path.join(root, base), next_name,
                                              allow_skip=len(self.files) > 1))
                 if choice is None:
-                    self.status.set(self.tr('已取消'))
+                    self.status.set(self.tr("已取消"))
                     return
                 if choice == "skip":
                     skip_existing = True
@@ -1078,9 +1122,7 @@ class App(_TkBase):
                 model_name = base if choice == "overwrite" else next_name
             else:
                 model_name = next_name
-            if model_name in used:
-                model_name = _find_available_model_name(model_name, root, used)
-            used.add(model_name)
+            used.add(folder_key(os.path.join(root, model_name)))
             out_dir = self.out_dir.get().strip() if self.out_mode.get() == "custom" else ""
             jobs.append((idx, path, model_name, out_dir))
 
@@ -1182,12 +1224,27 @@ class App(_TkBase):
                     physics_softness=float(opts["softness"]),
                     physics_preset=opts["preset"],
                     localize_names=bool(opts["jp_names"]),
+                    auto_morphs=bool(opts.get("auto_morphs", True)),
                     adjustment_bones=bool(opts.get("adjustment_bones", False)),
                     adjustment_offset=tuple(float(opts.get("adjustment_" + axis, DEFAULTS["adjustment_" + axis]))
                                             for axis in ("x", "y", "z")),
                     model_name=model_name,
                     out_dir=out_dir,
                 )
+                if path.lower().endswith(".pmx"):
+                    if not opts.get("experimental_reverse"):
+                        raise ValueError(self.tr("请先开启实验性反转。"))
+                    output, summary, warnings = convert_pmx(path, opt, opts.get("author", ""))
+                    for warning in warnings:
+                        self._q.put(("log", (self.tr("提示：") + translate_diagnostic(self._language, warning), "")))
+                    self._q.put(("log", (self.tr("写出：{p0}", p0=output), "")))
+                    self._q.put(("log", (translate_diagnostic(self._language, summary), "")))
+                    self._q.put(("log", (self.tr("VRM 0.x 回读自检通过"), "good")))
+                    self._q.put(("row", (idx, "ok", output)))
+                    ok_count += 1
+                    last_dir = os.path.dirname(os.path.abspath(output))
+                    self._q.put(("progress", (n + 1) / total * 100))
+                    continue
                 rep = Converter(opt).convert(path)
                 if not rep.ok:
                     self._q.put(("log", (self.tr('失败：') + ("；" if self._language == "zh" else "; ").join(translate_diagnostic(self._language, e) for e in rep.errors), "bad")))
@@ -1211,6 +1268,9 @@ class App(_TkBase):
                     self._q.put(("row", (idx, "ok", out_pmx)))
                     ok_count += 1
                     last_dir = os.path.dirname(os.path.abspath(rep.out_pmx))
+            except ValueError as exc:
+                self._q.put(("log", (self.tr("失败：") + translate_diagnostic(self._language, str(exc)), "bad")))
+                self._q.put(("row", (idx, "fail", "")))
             except Exception:  # noqa: BLE001
                 self._q.put(("log", (self.tr('异常：\n') + traceback.format_exc(), "bad")))
                 self._q.put(("row", (idx, "fail", out_pmx)))
@@ -1234,7 +1294,8 @@ class App(_TkBase):
                     for f in self.files:
                         if f["path"] == path:
                             f["title"], f["author"] = title, author
-                    self._refresh()
+                            self._refresh(update_status=False)
+                            break
                 elif kind == "row":
                     idx, st, out = payload
                     if 0 <= idx < len(self.files):

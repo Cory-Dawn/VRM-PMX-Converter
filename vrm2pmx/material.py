@@ -48,6 +48,27 @@ def _vec3(v, default=(0, 0, 0)):
     return np.array([float(x) for x in v[:3]], dtype=np.float64)
 
 
+def animated_alpha_materials(vrm) -> set[str]:
+    """Only animated visibility needs PMX's independent outline gated by opacity."""
+    names = set()
+    for group in vrm.blendshapes:
+        for value in group.get("materialValues") or []:
+            if value.get("propertyName", "_Color") != "_Color":
+                continue
+            name = value.get("materialName", "")
+            target = value.get("targetValue", [1, 1, 1, 1])
+            props = vrm.material_props(name).get("vectorProperties") or {}
+            if len(target) >= 4 and abs(float(target[3]) - _vec4(props.get("_Color"))[3]) >= 1e-9:
+                names.add(name)
+    return names
+
+
+def has_outline(props) -> bool:
+    fp = props.get("floatProperties") or {}
+    return (float(fp.get("_OutlineWidthMode", 0) or 0) > .5
+            and float(fp.get("_OutlineWidth", 0) or 0) > 0)
+
+
 def sanitize_filename(name: str, used: set[str]) -> str:
     name = re.sub(r'[\\/:*?"<>|]', "_", name).strip() or "texture"
     base, ext = os.path.splitext(name)
@@ -106,20 +127,7 @@ class MaterialConverter:
     # ----------------------------------------------------------------- materials
     def convert(self) -> tuple[list[PMXMaterial], list[ConvertedMaterial]]:
         v = self.vrm
-        alpha_animated = set()
-        for group in v.blendshapes:
-            if group.get("binds"):
-                continue
-            for value in group.get("materialValues", []) or []:
-                if value.get("propertyName", "_Color") != "_Color":
-                    continue
-                name = value.get("materialName", "")
-                target = value.get("targetValue", [1, 1, 1, 1])
-                target_alpha = float(target[3]) if len(target) >= 4 else 0.0
-                props = v.material_props(name).get("vectorProperties", {}) or {}
-                base_alpha = _vec4(props.get("_Color"))[3]
-                if abs(target_alpha - base_alpha) >= 1e-9:
-                    alpha_animated.add(name)
+        alpha_animated = animated_alpha_materials(v)
         out: list[ConvertedMaterial] = []
         for mi, mat in enumerate(v.materials):
             name = mat.get("name", f"material{mi}")
@@ -133,18 +141,16 @@ class MaterialConverter:
             color = _vec4(vp.get("_Color"), (1, 1, 1, 1))
             shade = _vec3(vp.get("_ShadeColor"), (0, 0, 0))
             outline_color = _vec4(vp.get("_OutlineColor"), (0, 0, 0, 1))
-            outline_mode = float(fp.get("_OutlineWidthMode", 0) or 0)
-            outline_width = float(fp.get("_OutlineWidth", 0) or 0)
-            has_outline = outline_mode > 0.5 and outline_width > 0.0
+            outlined = has_outline(props)
             cull_mode = fp.get("_CullMode")
             double_sided = bool(mat.get("doubleSided", False)) if cull_mode is None else float(cull_mode) == 0
-            if has_outline and name in alpha_animated:
+            if outlined and name in alpha_animated:
                 outline_color[3] *= color[3]
 
             flags = BASE_FLAGS
             if double_sided:
                 flags |= FLAG_DOUBLE_SIDED
-            if has_outline:
+            if outlined:
                 flags |= FLAG_OUTLINE
 
             tex_index = -1
@@ -163,7 +169,7 @@ class MaterialConverter:
             pm.ambient = tuple(shade)
             pm.flags = flags
             pm.edge_color = tuple(outline_color)
-            pm.edge_size = OUTLINE_SIZE if has_outline else 0.0
+            pm.edge_size = OUTLINE_SIZE if outlined else 0.0
             pm.texture = tex_index
             pm.sphere_texture = -1
             pm.sphere_mode = 0

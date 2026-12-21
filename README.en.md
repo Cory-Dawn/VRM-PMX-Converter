@@ -6,6 +6,12 @@
 
 A free, open-source Windows tool that converts VRM 0.x character models exported by UniVRM into PMX models for MikuMikuDance (MMD).
 
+## New in v1.6.0
+
+- VRM → PMX includes unregistered shape keys by default. A mapping report is saved next to the PMX. Use `--no-auto-morphs` to export registered expressions only.
+- Bone tails follow the humanoid chain. Outfit expressions can restore outline opacity along with the garment.
+- **PMX → VRM 0.x is experimental and off by default.** Enable it under **Experimental features** before adding PMX files. Mixed batches are supported. Check materials, expressions and physics after conversion. The conversion approximates skinning and spring bones and omits special IK and non-vertex morphs.
+
 ## Features
 
 - **Common MMD bones:** Creates standard and common auxiliary bones to reduce manual setup.
@@ -16,7 +22,7 @@ A free, open-source Windows tool that converts VRM 0.x character models exported
 - **Texture reuse:** Reuses the exported file when multiple materials reference the same texture.
 - **Inherited material settings:** Converts VRM material outlines and double-sided settings.
 - **Optional name conversion:** Converts some Chinese characters in material and morph names to Japanese forms to reduce garbled text.
-- **Easy to use:** Drag and drop files or add them in batches. Choose a light or dark theme and, when available in your version, Simplified Chinese, English or Japanese for the interface. The Windows package is about 66 MB and does not require Python to run.
+- **Easy to use:** Drag and drop files or add them in batches. Choose a light or dark theme and, when available in your version, Simplified Chinese, English or Japanese for the interface. The Windows package is about 70 MB and does not require Python to run.
 
 Results depend on the model, materials and motion; physics, outlines and morphs may not match every source exactly. Check the converted model in MMD or PMX Editor. Name conversion changes names and can affect morph tracks in existing motions.
 
@@ -52,6 +58,7 @@ Command-line use:
 
 ```powershell
 py -3.14 -m vrm2pmx.cli "input.vrm" -o "output_directory"
+py -3.14 -m vrm2pmx.cli "input.pmx" --experimental-reverse -o "output_directory" --author "Original author"
 ```
 
 ## Build for Windows
@@ -64,7 +71,7 @@ py -3.13 -m PyInstaller --noconfirm --clean VRM2PMX.spec
 py -3.13 -m PyInstaller --noconfirm --clean VRM2PMX-CLI.spec
 ```
 
-The executables are placed in `dist/`. The v1.5.1 release was built with Python 3.13.17, NumPy 2.5.4, Pillow 13.0.0, pypinyin 0.55.0, tkinterdnd2 0.7.0 and PyInstaller 6.22.3.
+The executables are placed in `dist/`. The v1.6.0 release was built with Python 3.13.17, NumPy 2.5.4, Pillow 13.0.0, pypinyin 0.55.0, tkinterdnd2 0.7.0 and PyInstaller 6.22.3.
 
 The source icon is `assets/VRM2PMX.svg`; run `py -3.13 dev/make_icon.py` to regenerate the PNG and ICO.
 

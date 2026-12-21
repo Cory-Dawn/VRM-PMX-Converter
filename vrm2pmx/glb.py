@@ -112,9 +112,11 @@ def normalize_components(out: np.ndarray, component_type: int) -> np.ndarray:
     return out.astype(np.float32) / maxv
 
 
-def read_glb(path: str) -> GlbFile:
+def read_glb(path: str, *, json_only: bool = False) -> GlbFile:
     with open(path, "rb") as f:
         header = f.read(12)
+        if len(header) != 12:
+            raise ValueError("GLB 文件头不完整")
         magic, version, length = struct.unpack("<III", header)
         if magic != GLB_MAGIC:
             raise ValueError(f"not a GLB file: {path}")
@@ -128,6 +130,8 @@ def read_glb(path: str) -> GlbFile:
             payload = f.read(clen)
             if ctype == CHUNK_JSON:
                 json_chunk = payload
+                if json_only:
+                    break
             elif ctype == CHUNK_BIN:
                 bin_chunk = payload
     gltf = json.loads(json_chunk.decode("utf-8"))

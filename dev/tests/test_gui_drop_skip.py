@@ -26,6 +26,125 @@ class GuiDropAndSkipTests(unittest.TestCase):
         self.env.stop()
         self.tmp.cleanup()
 
+    def test_reverse_opt_in_and_reset(self):
+        app = self.app
+        pmx = Path(self.tmp.name) / "原 模型.PMX"
+        pmx.write_bytes(b"keep")
+        vrm = pmx.with_suffix(".vrm")
+        vrm.touch()
+        self.assertFalse(app.experimental_reverse.get())
+        self.assertNotIn(".pmx", app.empty_hint.cget("text"))
+        event = SimpleNamespace(data="{" + str(pmx) + "}")
+        self.assertEqual(app._drop_files(event), REFUSE_DROP)
+        self.assertIn("实验性功能", app.status.get())
+        self.assertFalse(app.files)
+        with patch("vrm2pmx.gui.threading.Thread"), \
+             patch("vrm2pmx.gui.filedialog.askdirectory", return_value=self.tmp.name), \
+             patch("vrm2pmx.gui.filedialog.askopenfilenames", return_value=[str(pmx)]) as pick:
+            app.add_files()
+            self.assertNotIn("*.pmx", str(pick.call_args))
+            app.add_folder()
+            self.assertEqual([f["path"] for f in app.files], [str(vrm)])
+            app._q.put(("meta", (str(vrm), "test", "")))
+            app._poll()
+            self.assertIn("实验性功能", app.status.get())
+            app.reverse_toggle._toggle()
+            app.add_files()
+            self.assertIn("*.pmx", str(pick.call_args))
+            app.add_folder()
+            self.assertEqual(len(app.files), 2)
+            for language in ("en", "ja", "zh"):
+                app.language.set(language)
+                app.update_idletasks()
+                self.assertIn("→ PMX", app.tree.set("0", "title"))
+                self.assertIn("→ VRM", app.tree.set("1", "title"))
+            app.vrm_author.set("tester")
+            app._save_settings()
+            self.assertTrue(app._load_settings()["experimental_reverse"])
+            app.theme.set("dark" if app._mode == "light" else "light")
+            self.assertTrue(app.author_row.winfo_manager())
+            self.assertIn(".pmx", app.empty_hint.cget("text"))
+            app.tree.selection_set("1")
+            app.reset_settings()
+            self.assertFalse(app.experimental_reverse.get())
+            self.assertFalse(app.author_row.winfo_manager())
+            self.assertEqual(app.vrm_author.get(), "")
+            self.assertEqual([f["path"] for f in app.files], [str(vrm)])
+            self.assertEqual(pmx.read_bytes(), b"keep")
+            self.assertFalse(app.tree.selection())
+            app.reverse_toggle._toggle()
+            self.assertEqual(app._drop_files(event), COPY)
+
+    def test_reverse_busy_lock_and_worker_guard(self):
+        app = self.app
+        opts = app._collect_settings()
+        app.experimental_reverse.set(True)
+        app._busy = True
+        app._sync()
+        app.reverse_toggle._toggle()
+        app.reset_settings()
+        self.assertTrue(app.experimental_reverse.get())
+        with patch("vrm2pmx.gui.convert_pmx") as convert:
+            app._run([(0, "demo.pmx", "demo", "")], opts)
+            convert.assert_not_called()
+            self.assertEqual(list(app._q.queue)[-1][1][:2], (0, 1))
+
+    def test_old_settings_and_gui_reverse_conversion(self):
+        from dev.test_reverse import fixture, write_pmx, VRM
+        folder = Path(self.tmp.name)
+        settings = folder / "VRM2PMX" / "settings.json"
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text('{"auto_morphs": false}', encoding="utf-8")
+        destroy_app(self.app)
+        self.app = app = App()
+        app.withdraw()
+        self.assertFalse(app.experimental_reverse.get())
+        self.assertFalse(app.auto_morphs.get())
+        model = folder / "demo.pmx"
+        write_pmx(fixture(), model)
+        app.experimental_reverse.set(True)
+        app.vrm_author.set("tester")
+        with patch("vrm2pmx.gui.threading.Thread") as worker:
+            app._add_paths([str(model)])
+            app.start()
+        app._run(*worker.call_args.kwargs["args"])
+        with patch.object(app, "_show_done_dialog"):
+            app._poll()
+        self.assertEqual(app.files[0]["status"], "ok")
+        self.assertEqual(VRM(app.files[0]["out"]).ext["meta"]["author"], "tester")
+        self.assertTrue(app.reverse_toggle._enabled)
+        self.assertTrue(app._load_settings()["experimental_reverse"])
+
+    def test_same_names_in_separate_roots(self):
+        app = self.app
+        base = Path(self.tmp.name)
+        paths = [str(base / name / "model.vrm") for name in ("a", "b")]
+        with patch("vrm2pmx.gui.threading.Thread") as worker:
+            app._add_paths(paths)
+            app.start()
+        jobs = worker.call_args.kwargs["args"][0]
+        self.assertEqual([j[2] for j in jobs], ["model", "model"])
+
+    def test_auto_morphs_setting(self):
+        app = self.app
+        self.assertTrue(app._collect_settings()["auto_morphs"])
+        app.geometry("960x720-10000-10000")
+        app.deiconify()
+        app.update()
+        self.assertLessEqual(app.morph_toggle.winfo_width(), app.settings_scroll.winfo_width())
+        app.morph_toggle.event_generate("<Button-1>", x=10, y=10)
+        self.assertFalse(app._collect_settings()["auto_morphs"])
+        app._save_settings()
+        self.assertFalse(app._load_settings()["auto_morphs"])
+        app.reset_settings()
+        self.assertTrue(app.auto_morphs.get())
+        with patch("vrm2pmx.gui.threading.Thread"):
+            app.experimental_reverse.set(True)
+            app._add_paths(["test.pmx"])
+            self.assertFalse(app.morph_toggle._enabled)
+            app._add_paths(["test.vrm"])
+            self.assertTrue(app.morph_toggle._enabled)
+
     def test_settings_scroll_in_small_window_and_theme_changes(self):
         app = self.app
         app.geometry("960x720-10000-10000")
@@ -35,6 +154,9 @@ class GuiDropAndSkipTests(unittest.TestCase):
             app.theme.set(theme)
             app.update()
             canvas = app.settings_scroll
+            self.assertLessEqual(app.reverse_toggle.winfo_reqwidth(), canvas.winfo_width())
+            self.assertLessEqual(app.reverse_toggle.winfo_rooty() + app.reverse_toggle.winfo_height(),
+                                 canvas.winfo_rooty() + canvas.winfo_height())
             self.assertLess(canvas.yview()[1], 1.0)
             app.soft_slider.event_generate("<MouseWheel>", delta=-120)
             wait_ms(app, 230)

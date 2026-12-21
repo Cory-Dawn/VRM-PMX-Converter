@@ -17,6 +17,21 @@ def _rule(pattern: str, en: str, ja: str) -> None:
     _RULES.append((re.compile(pattern, re.DOTALL), en, ja))
 
 
+_rule(r"核对 (\d+) 个网格形态键，补全 (\d+) 个有位移的原键（同名加序号 (\d+) 个），另保留 (\d+) 个空槽，无法转换 (\d+) 个",
+      "Checked {0} shape keys, added {1} active keys ({2} renamed), kept {3} empty slots, skipped {4}",
+      "シェイプキー {0} 件を確認、変形あり {1} 件を補完（うち {2} 件に連番）、空欄 {3} 件を保持、{4} 件をスキップ")
+_rule(r"形态键核对表：(.*)", "Shape key report: {0}", "シェイプキー対応表：{0}")
+_rule(r"无法写入形态键核对表：(.*)", "Could not write shape key report: {0}", "対応表の書き込みに失敗しました：{0}")
+_rule(r"顶点 (\d+)  人体骨骼 (\d+)  表情 (\d+)  材质 (\d+)  贴图 (\d+)  弹簧组 (\d+)",
+      "Vertices {0}  Humanoid bones {1}  Expressions {2}  Materials {3}  Textures {4}  Spring groups {5}",
+      "頂点 {0}  人体ボーン {1}  表情 {2}  材質 {3}  テクスチャ {4}  スプリンググループ {5}")
+_rule(r"跳过 (\d+) 个空表情或非顶点表情", "Skipped {0} empty or non-vertex morphs", "空または頂点以外のモーフ {0} 件をスキップしました")
+_rule(r"SpringBone 为刚体链近似，不保留 Bullet 关节约束", "Spring bones approximate rigid-body chains. Bullet constraints are omitted.", "剛体チェーンをスプリングボーンで近似します。Bullet のジョイント制約は引き継がれません。")
+_rule(r"未匹配表情预设：(.*)", "Unmatched expression presets: {0}", "一致しない表情プリセット：{0}")
+_rule(r"无法识别必需的人体骨骼，请检查骨名：(.*)", "Missing required humanoid bones. Check bone names: {0}", "必須人体ボーンがありません。ボーン名を確認してください：{0}")
+_rule(r"SDEF/QDEF 已近似为线性蒙皮", "SDEF/QDEF approximated with linear skinning", "SDEF/QDEF をリニアスキニングで近似しました")
+_rule(r"跳过贴图 (.*)（(.*)）", "Skipped texture {0} ({1})", "テクスチャ {0} をスキップしました（{1}）")
+_rule(r"(\d+) 个顶点缺少有效权重，已绑定到 hips", "Bound {0} vertices without valid weights to hips", "有効なウェイトがない頂点 {0} 個を hips に割り当てました")
 _rule(r"读取 VRM 失败：(.*)", "Failed to read VRM: {0}", "VRM の読み込みに失敗しました：{0}")
 _rule(r"已把手臂下摆 (" + _N + r")°（A-pose）", "Arms lowered by {0}° (A-pose)", "腕を {0}° 下げました（A ポーズ）")
 _rule(r"已将 (\d+) 个材质/形态键名称转为日文字形", "Converted {0} material/morph names to Japanese glyphs", "{0} 件の材質・モーフ名を日本語の字形に変換しました")

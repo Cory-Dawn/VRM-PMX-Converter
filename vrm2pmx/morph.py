@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .material import animated_alpha_materials, has_outline
 from .pmx import PMXMorph
 
 PANEL_RESERVED = 0
@@ -79,6 +80,7 @@ class MorphResult:
     morphs: list[PMXMorph] = field(default_factory=list)
     panels: dict[str, int] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    audit: list[tuple[int, int, str, int | None, str]] = field(default_factory=list)
 
 
 class MorphConverter:
@@ -88,94 +90,179 @@ class MorphConverter:
         self.scale = scale
         self.material_name_map = material_name_map  # VRM material name -> PMX material index
         self.vertex_rot = vertex_rot or {}
+        self.meshes = {mesh.index: mesh for mesh in getattr(vrm, "meshes", [])}
 
-    def convert(self) -> MorphResult:
+    def convert(self, auto_morphs: bool = True) -> MorphResult:
         res = MorphResult()
         v = self.vrm
 
+        self.alpha_animated = animated_alpha_materials(v)
+        direct = {}
+        names = {g.get("name", "").strip() for g in v.blendshapes}
         for group in v.blendshapes:
             name = group.get("name", "").strip()
             if not name:
                 continue
             binds = group.get("binds", []) or []
             mat_values = group.get("materialValues", []) or []
-            is_binary = bool(group.get("isBinary"))
-
-            if binds:
-                offsets = self._vertex_offsets(binds)
-                # keep even empty morphs: vrc.v_sil legitimately has no movement
-                # and the reference models keep the slot so VMD mouth tracks
-                # still find their target.
-                mo = PMXMorph()
-                mo.name = name
-                mo.name_en = ""
-                mo.panel = classify_panel(name)
-                mo.type = 1
-                mo.offsets = offsets
-                res.morphs.append(mo)
-                res.panels[name] = mo.panel
+            mat = self._material_offsets(mat_values) if mat_values else []
+            verts = self._vertex_offsets(binds) if binds else []
+            panel = classify_panel(name)
+            if binds and mat and verts:
+                # A single PMX slider must drive both the mesh and its material.
+                # Reserved helpers are intentionally omitted from display frames.
+                first = len(res.morphs)
+                for kind, offsets in ((1, verts), (8, mat)):
+                    helper = f"__mix_{first}_{kind}"
+                    while helper in names:
+                        helper += "_"
+                    names.add(helper)
+                    res.morphs.append(PMXMorph(name=helper, panel=PANEL_RESERVED,
+                                              type=kind, offsets=offsets))
+                mo = PMXMorph(name=name, panel=panel, type=0,
+                              offsets=[(first, 1.), (first + 1, 1.)])
+            elif mat:
+                mo = PMXMorph(name=name, panel=panel, type=8, offsets=mat)
+            elif binds:
+                if len(binds) == 1 and float(binds[0].get("weight", 100)) == 100:
+                    b = binds[0]
+                    key = (int(b.get("mesh", -1)), int(b.get("index", -1)))
+                    direct.setdefault(key, {})[name] = len(res.morphs)
+                # Keep named silent slots such as vrc.v_sil for VMD compatibility.
+                mo = PMXMorph(name=name, panel=panel, type=1, offsets=verts)
+            else:
                 continue
+            res.morphs.append(mo)
+            res.panels[name] = panel
 
-            if mat_values:
-                offsets = self._material_offsets(mat_values, is_binary)
-                if offsets:
-                    mo = PMXMorph()
-                    mo.name = name
-                    mo.name_en = ""
-                    mo.panel = classify_panel(name)
-                    mo.type = 8
-                    mo.offsets = offsets
-                    res.morphs.append(mo)
-                    res.panels[name] = mo.panel
-                continue
-
-            # empty group (Neutral et al.) is dropped on purpose
+        if auto_morphs:
+            self._add_unbound(res, direct)
         return res
 
-    # ------------------------------------------------------------------ vertex
+    def _target_name(self, mi, ti):
+        mesh = self.vrm.gltf["meshes"][mi]
+        for source in [mesh, *mesh["primitives"]]:
+            names = (source.get("extras") or {}).get("targetNames") or []
+            if isinstance(names, list) and ti < len(names) and isinstance(names[ti], str) and names[ti].strip():
+                return names[ti].strip()
+        for prim in mesh["primitives"]:
+            targets = prim.get("targets") or []
+            if ti < len(targets) and "POSITION" in targets[ti]:
+                acc = self.vrm.gltf["accessors"][targets[ti]["POSITION"]]
+                if isinstance(acc.get("name"), str) and acc["name"].strip():
+                    return acc["name"].strip()
+        return ""
+
+    @staticmethod
+    def _same_offsets(morph, offsets):
+        # Compare at PMX float32 precision and keep distinct VMD aliases.
+        return (morph.type == 1 and len(morph.offsets) == len(offsets)
+                and all(i == j and np.array_equal(a.astype(np.float32), b.astype(np.float32))
+                        for (i, a), (j, b) in zip(morph.offsets, offsets)))
+
+    def _add_unbound(self, res, direct):
+        # Preserve original names as VMD aliases. Group membership alone is
+        # insufficient: a clip can rename, combine, or attenuate any raw key.
+        by_name = {}
+        for idx, mo in enumerate(res.morphs):
+            by_name.setdefault(mo.name, []).append(idx)
+        added = renamed = 0
+        empty = {}
+        for mi, mesh in self.meshes.items():
+            count = max((len(targets) for _, targets in mesh.morph_chunks), default=0)
+            for ti in range(count):
+                base = f"Morph_{mi}_{ti}"
+                try:
+                    raw = self._target_name(mi, ti)
+                    base = raw or base
+                    clips = direct.get((mi, ti), {})
+                    if base in clips or (not raw and clips):
+                        idx = clips[base] if raw else next(iter(clips.values()))
+                        res.audit.append((mi, ti, base, idx, "已登记"))
+                        continue
+                    if not any(ti < len(ids) and ids[ti] is not None for _, ids in mesh.morph_chunks):
+                        res.audit.append((mi, ti, base, None, "无 POSITION，不能转为顶点表情"))
+                        continue
+                    offsets = self._vertex_offsets([dict(mesh=mi, index=ti)])
+                except (IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
+                    res.audit.append((mi, ti, base, None, f"数据异常：{exc}"))
+                    continue
+                if not offsets:
+                    # Delay empty slots so a placeholder on hair/clothing can
+                    # never claim the name of a moving key on the face.
+                    if raw:
+                        empty.setdefault(base, []).append((mi, ti))
+                    else:
+                        res.audit.append((mi, ti, base, None, "无名空项"))
+                    continue
+                match = next((idx for idx in by_name.get(base, [])
+                              if self._same_offsets(res.morphs[idx], offsets)), None)
+                if match is not None:
+                    res.audit.append((mi, ti, base, match, "同名同位移"))
+                    continue
+                name = base
+                n = 1
+                while name in by_name:
+                    name = f"{base}.{n:03}"
+                    n += 1
+                renamed += name != base
+                idx = len(res.morphs)
+                res.morphs.append(PMXMorph(name=name, panel=classify_panel(base), type=1, offsets=offsets))
+                res.panels[name] = classify_panel(base)
+                by_name.setdefault(base, []).append(idx)
+                if name != base:
+                    by_name[name] = [idx]
+                res.audit.append((mi, ti, base, idx, "原始形态键"))
+                added += 1
+        slots = 0
+        for base, sources in empty.items():
+            if base not in by_name:
+                by_name[base] = [len(res.morphs)]
+                res.morphs.append(PMXMorph(name=base, panel=classify_panel(base), type=1))
+                res.panels[base] = classify_panel(base)
+                slots += 1
+            for mi, ti in sources:
+                res.audit.append((mi, ti, base, by_name[base][0], "源位移为零，按名称保留一次"))
+        skipped = sum(row[3] is None for row in res.audit)
+        if res.audit:
+            res.warnings.append(f"核对 {len(res.audit)} 个网格形态键，补全 {added} 个有位移的原键"
+                                f"（同名加序号 {renamed} 个），另保留 {slots} 个空槽，无法转换 {skipped} 个")
+
     def _vertex_offsets(self, binds) -> list:
         v = self.vrm
         merged: dict[int, np.ndarray] = {}
         for bind in binds:
-            mesh_idx = int(bind.get("mesh", -1))
-            target_idx = int(bind.get("index", -1))
+            mi = int(bind.get("mesh", -1))
+            ti = int(bind.get("index", -1))
             weight = float(bind.get("weight", 100.0)) / 100.0
-            if mesh_idx < 0 or mesh_idx >= len(v.meshes):
+            mesh = self.meshes.get(mi)
+            if mesh is None or ti < 0:
                 continue
-            mesh = v.meshes[mesh_idx]
-            gltf_mesh = v.gltf["meshes"][mesh_idx]
-            if not gltf_mesh.get("primitives"):
-                continue
-            targets = gltf_mesh["primitives"][0].get("targets") or []
-            if target_idx < 0 or target_idx >= len(targets):
-                continue
-            tgt = targets[target_idx]
-            if "POSITION" not in tgt:
-                continue
-            delta = v.glb.accessor(tgt["POSITION"]).astype(np.float64)
-            if len(delta) != mesh.count:
-                # target length must match the mesh vertex count
-                n = min(len(delta), mesh.count)
-                delta = delta[:n]
-            if getattr(v, "mirrored", False):
-                delta[:, 0] *= -1.0          # right-handed -> left-handed
-            delta = delta * (self.scale * weight)
-            # if the arms were baked into an A-pose the deltas must follow
-            rot = self.vertex_rot.get(mesh_idx)
-            if rot is not None and len(rot) >= len(delta):
-                delta = np.einsum("nij,nj->ni", rot[:len(delta)], delta)
-            for i in range(len(delta)):
-                if np.abs(delta[i]).sum() < 1e-9:
-                    continue
-                gi = mesh.vertex_offset + i
-                if gi in merged:
-                    merged[gi] = merged[gi] + delta[i]
-                else:
-                    merged[gi] = delta[i].copy()
-        return [(gi, d) for gi, d in sorted(merged.items())]
+            start = 0
+            for vao, targets in mesh.morph_chunks:
+                accessor = targets[ti] if ti < len(targets) else None
+                count = v.gltf["accessors"][vao]["count"]
+                if accessor is not None:
+                    delta = v.glb.accessor(accessor).astype(np.float64)
+                    if delta.shape != (count, 3) or not np.isfinite(delta).all():
+                        raise ValueError("形态键顶点数量或位移数据异常")
+                    if getattr(v, "mirrored", False):
+                        delta[:, 0] *= -1.0
+                    delta *= self.scale * weight
+                    rot = self.vertex_rot.get(mi)
+                    if rot is not None:
+                        delta = np.einsum("nij,nj->ni", rot[start:start+count], delta)
+                    for i in np.flatnonzero(np.abs(delta).sum(axis=1) >= 1e-9):
+                        gi = mesh.vertex_offset + start + int(i)
+                        if gi in merged:
+                            merged[gi] = merged[gi] + delta[i]
+                        else:
+                            merged[gi] = delta[i].copy()
+                start += count
+        return sorted(merged.items())
 
     # ---------------------------------------------------------------- material
-    def _material_offsets(self, mat_values, is_binary: bool) -> list:
+    def _material_offsets(self, mat_values) -> list:
         v = self.vrm
         # One PMX material morph entry per material. Multiple VRM properties
         # for the same material must be merged, otherwise MMD only applies the
@@ -200,15 +287,17 @@ class MorphConverter:
                 "diffuse": np.zeros(4),
                 "ambient": np.zeros(3),
                 "edge": np.zeros(4),
+                "outline_target": None,
             })
 
             if prop == "_Color":
-                diff = tgt - base["diffuse"]
-                if np.abs(diff).sum() < 1e-9:
-                    continue
-                a["diffuse"] += diff
-                # Initial edge alpha is scaled by material alpha during export.
-                a["edge"][3] += base["outline_alpha"] * diff[3]
+                a["diffuse"] = tgt[:4] - base["diffuse"]
+                if len(target) < 4:
+                    a["diffuse"][3] = 0.
+            elif prop == "_OutlineColor" and base["outlined"]:
+                a["edge"][:3] = tgt[:3] - base["outline"][:3]
+                if len(target) >= 4:
+                    a["outline_target"] = tgt[3]
             elif prop == "_EmissionColor":
                 # PMX materials have no emission channel. MMD's ambient
                 # (環境色) is the closest additive colour term, so map the
@@ -218,12 +307,20 @@ class MorphConverter:
                 if np.abs(delta).sum() < 1e-9:
                     continue
                 a["ambient"] += delta
-            # Other MToon properties (rim, shade, outline) are not exposed by
+            # Other MToon properties (rim, shade) are not exposed by
             # PMX material morphs and are intentionally ignored.
 
         out = []
         for pmx_idx in sorted(acc):
             a = acc[pmx_idx]
+            base = cache[pmx_idx]
+            if base["outlined"]:
+                # Explicit outline keys are absolute, not a second multiplier.
+                # Resolve after collecting both properties, regardless of order.
+                if a["outline_target"] is not None:
+                    a["edge"][3] = a["outline_target"] - base["edge_alpha"]
+                else:
+                    a["edge"][3] = base["outline"][3] * a["diffuse"][3]
             if (np.abs(a["diffuse"]).sum() < 1e-9
                     and np.abs(a["ambient"]).sum() < 1e-9
                     and np.abs(a["edge"]).sum() < 1e-9):
@@ -242,6 +339,7 @@ class MorphConverter:
         props = v.material_props(mat_name)
         vp = props.get("vectorProperties", {}) or {}
         color = vp.get("_Color") or [1, 1, 1, 1]
+        outline = np.array(vp.get("_OutlineColor") or [0, 0, 0, 1], dtype=np.float64)
         emission = vp.get("_EmissionColor")
         if emission is None:
             # GLB fallback for materials without VRM materialProperties.
@@ -254,5 +352,7 @@ class MorphConverter:
         return {
             "diffuse": np.array([float(x) for x in color[:4]], dtype=np.float64),
             "emission": np.array([float(x) for x in emission[:4]], dtype=np.float64),
-            "outline_alpha": float((vp.get("_OutlineColor") or [0, 0, 0, 1])[3]),
+            "outlined": has_outline(props),
+            "outline": outline,
+            "edge_alpha": outline[3] * (color[3] if mat_name in self.alpha_animated else 1.),
         }

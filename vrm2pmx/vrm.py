@@ -33,7 +33,9 @@ class MeshData:
     joints: np.ndarray           # (n,4) global bone ids (already mapped through skin)
     weights: np.ndarray
     primitives: list[Primitive] = field(default_factory=list)
-    vertex_offset: int = 0       # offset into the concatenated vertex array
+    vertex_offset: int = 0
+    # In the same order as the vertex array: (position accessor, per-target accessors).
+    morph_chunks: list[tuple[int, tuple]] = field(default_factory=list)       # offset into the concatenated vertex array
 
     @property
     def count(self) -> int:
@@ -151,8 +153,8 @@ class VRM:
 
     # ----------------------------------------------------------------- meshes
     def _load_meshes(self):
-        """Flatten every mesh into one vertex array, one entry per unique
-        POSITION accessor (UniVRM splits a mesh into per-material primitives
+        """Flatten every mesh into one vertex array, one entry per distinct
+        set of position and morph buffers (UniVRM splits a mesh into per-material primitives
         that all share the same vertex buffer)."""
         offset = 0
         for mi, mesh in enumerate(self.gltf.get("meshes", [])):
@@ -160,57 +162,61 @@ class VRM:
             M = self.world[node] if node is not None else np.eye(4)
             nrm_mat = M[:3, :3]
             prims = mesh.get("primitives", [])
-            seen: dict[int, int] = {}       # accessor -> local index
-            order: list[int] = []
-            for pi, prim in enumerate(prims):
-                vao = prim["attributes"]["POSITION"]
-                if vao not in seen:
-                    seen[vao] = len(order)
-                    order.append(vao)
-
-            if not order:
+            if not prims:
                 continue
-
-            first = prims[0]
-            pos = self.glb.accessor(first["attributes"]["POSITION"]).astype(np.float64)
-            nrm = self.glb.accessor(first["attributes"]["NORMAL"]).astype(np.float64)
-            uv = self.glb.accessor(first["attributes"]["TEXCOORD_0"]).astype(np.float64)
-
-            # world transform (VRM exports are usually identity, but be safe)
-            pos = pos @ M[:3, :3].T + M[:3, 3]
-            if abs(np.linalg.det(nrm_mat)) > 1e-9:
-                inv = np.linalg.inv(nrm_mat).T
-                nrm = nrm @ inv.T
-            ln = np.linalg.norm(nrm, axis=1, keepdims=True)
-            nrm = nrm / np.maximum(ln, 1e-12)
-
-            joints = np.zeros((len(pos), 4), dtype=np.int64)
-            weights = np.zeros((len(pos), 4), dtype=np.float64)
-            skin_id = self.nodes[node].get("skin") if node is not None else None
-            if skin_id is not None and "JOINTS_0" in first["attributes"]:
-                skin = self.gltf["skins"][skin_id]
-                jraw = self.glb.accessor(first["attributes"]["JOINTS_0"]).astype(np.int64)
-                wraw = self.glb.accessor(first["attributes"]["WEIGHTS_0"]).astype(np.float64)
-                joints = np.vectorize(lambda v: skin["joints"][int(v)])(jraw)
-                weights = wraw
-                # normalise
-                ssum = weights.sum(1, keepdims=True)
-                weights = np.where(ssum > 1e-9, weights / np.maximum(ssum, 1e-9), 0.0)
-
-            md = MeshData(
-                index=mi, name=mesh.get("name", f"mesh{mi}"), node=node if node is not None else -1,
-                positions=pos, normals=nrm, uvs=uv, joints=joints, weights=weights,
-                vertex_offset=offset,
-            )
-            for pi, prim in enumerate(prims):
-                idx = self.glb.indices(prim["indices"]).reshape(-1)
-                md.primitives.append(Primitive(
-                    material=prim.get("material", -1),
-                    indices=idx,
-                    vao=prim["attributes"]["POSITION"],
-                ))
-            offset += len(pos)
+            # A shared base POSITION does not imply shared morph deltas.
+            # Split only when a primitive needs its own set of vertex offsets.
+            chunks = {}
+            bases = {}
+            keys = []
+            total = 0
+            for prim in prims:
+                vao = prim["attributes"]["POSITION"]
+                key = (vao, tuple(t.get("POSITION") for t in prim.get("targets") or []))
+                keys.append(key)
+                if key not in chunks:
+                    chunks[key] = self._vertex_chunk(prim, node, M, nrm_mat)
+                    bases[key] = total
+                    total += len(chunks[key][0])
+            arrays = (next(iter(chunks.values())) if len(chunks) == 1 else
+                      [np.concatenate(parts) for parts in zip(*chunks.values())])
+            md = MeshData(index=mi, name=mesh.get("name", f"mesh{mi}"), node=node if node is not None else -1,
+                          positions=arrays[0], normals=arrays[1], uvs=arrays[2], joints=arrays[3],
+                          weights=arrays[4], vertex_offset=offset, morph_chunks=list(chunks))
+            for prim, key in zip(prims, keys):
+                vao = prim["attributes"]["POSITION"]
+                idx = self.glb.indices(prim["indices"]).reshape(-1) + bases[key]
+                md.primitives.append(Primitive(material=prim.get("material", -1), indices=idx, vao=vao))
+            offset += total
             self.meshes.append(md)
+
+    def _vertex_chunk(self, first, node, M, nrm_mat):
+        pos = self.glb.accessor(first["attributes"]["POSITION"]).astype(np.float64)
+        nrm = self.glb.accessor(first["attributes"]["NORMAL"]).astype(np.float64)
+        uv = self.glb.accessor(first["attributes"]["TEXCOORD_0"]).astype(np.float64)
+
+        # world transform (VRM exports are usually identity, but be safe)
+        pos = pos @ M[:3, :3].T + M[:3, 3]
+        if abs(np.linalg.det(nrm_mat)) > 1e-9:
+            inv = np.linalg.inv(nrm_mat).T
+            nrm = nrm @ inv.T
+        ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+        nrm = nrm / np.maximum(ln, 1e-12)
+
+        joints = np.zeros((len(pos), 4), dtype=np.int64)
+        weights = np.zeros((len(pos), 4), dtype=np.float64)
+        skin_id = self.nodes[node].get("skin") if node is not None else None
+        if skin_id is not None and "JOINTS_0" in first["attributes"]:
+            skin = self.gltf["skins"][skin_id]
+            jraw = self.glb.accessor(first["attributes"]["JOINTS_0"]).astype(np.int64)
+            wraw = self.glb.accessor(first["attributes"]["WEIGHTS_0"]).astype(np.float64)
+            joints = np.vectorize(lambda v: skin["joints"][int(v)])(jraw)
+            weights = wraw
+            # normalise
+            ssum = weights.sum(1, keepdims=True)
+            weights = np.where(ssum > 1e-9, weights / np.maximum(ssum, 1e-9), 0.0)
+
+        return pos, nrm, uv, joints, weights
 
     def _mesh_node(self, mesh_index: int):
         for ni, nd in enumerate(self.nodes):

@@ -48,6 +48,10 @@ class Buf:
         self.pos += 2
         return v
 
+    def vertex_index(self, size: int) -> int:
+        # PMX vertex indices are unsigned, unlike bone and material indices.
+        return self.u32() if size == 4 else self.u16() if size == 2 else self.u8()
+
     def i32(self) -> int:
         v = struct.unpack_from("<i", self.data, self.pos)[0]
         self.pos += 4
@@ -110,6 +114,16 @@ class Writer:
         raw = s.encode(self.encoding, errors="replace")
         self.i32(len(raw))
         self.parts.append(raw)
+
+    def vertex_index(self, v: int, size: int):
+        if not 0 <= v < 1 << (size * 8):
+            raise ValueError("PMX vertex index out of range")
+        if size == 4:
+            self.u32(v)
+        elif size == 2:
+            self.u16(v)
+        else:
+            self.u8(v)
 
     def idx(self, v: int, size: int):
         """Write a signed index in 1/2/4 bytes."""
@@ -320,7 +334,7 @@ def parse_pmx(data: bytes) -> PMXModel:
     fcount = b.i32()
     faces = np.empty(fcount, dtype=np.int32)
     for i in range(fcount):
-        faces[i] = b.idx_read(m.idx_vertex)
+        faces[i] = b.vertex_index(m.idx_vertex)
     m.faces = faces
 
     # ---- textures
@@ -404,11 +418,11 @@ def parse_pmx(data: bytes) -> PMXModel:
             if mo.type == 0:
                 offs.append((b.idx_read(m.idx_morph), b.f32()))
             elif mo.type == 1:
-                offs.append((b.idx_read(m.idx_vertex), np.array(b.vec(3))))
+                offs.append((b.vertex_index(m.idx_vertex), np.array(b.vec(3))))
             elif mo.type == 2:
                 offs.append((b.idx_read(m.idx_bone), np.array(b.vec(3)), np.array(b.vec(4))))
             elif 3 <= mo.type <= 7:
-                offs.append((b.idx_read(m.idx_vertex), np.array(b.vec(4))))
+                offs.append((b.vertex_index(m.idx_vertex), np.array(b.vec(4))))
             elif mo.type == 8:
                 offs.append((
                     b.idx_read(m.idx_material),
@@ -512,7 +526,7 @@ def parse_pmx(data: bytes) -> PMXModel:
                 LST=b.f32(), AST=b.f32(), VST=b.f32(),
             )
             sb["anchors"] = [b.idx_read(m.idx_rigid) for _ in range(b.i32())]
-            sb["pins"] = [b.idx_read(m.idx_vertex) for _ in range(b.i32())]
+            sb["pins"] = [b.vertex_index(m.idx_vertex) for _ in range(b.i32())]
             m.soft_bodies.append(sb)
 
     return m
@@ -580,7 +594,7 @@ def write_pmx(m: PMXModel, path: str):
     # faces
     w.i32(len(m.faces))
     for i in m.faces:
-        w.idx(int(i), m.idx_vertex)
+        w.vertex_index(int(i), m.idx_vertex)
 
     # textures
     w.i32(len(m.textures))
@@ -658,14 +672,14 @@ def write_pmx(m: PMXModel, path: str):
                 w.idx(off[0], m.idx_morph)
                 w.f32(off[1])
             elif mo.type == 1:
-                w.idx(off[0], m.idx_vertex)
+                w.vertex_index(off[0], m.idx_vertex)
                 w.f32s(off[1])
             elif mo.type == 2:
                 w.idx(off[0], m.idx_bone)
                 w.f32s(off[1])
                 w.f32s(off[2])
             elif 3 <= mo.type <= 7:
-                w.idx(off[0], m.idx_vertex)
+                w.vertex_index(off[0], m.idx_vertex)
                 w.f32s(off[1])
             elif mo.type == 8:
                 w.idx(off[0], m.idx_material)

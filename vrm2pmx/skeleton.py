@@ -146,7 +146,7 @@ class BoneBuild:
         b.layer = self.layer
         b.flags = self.flags
         b.tail_bone = self.tail_bone
-        b.tail_offset = self.tail_offset
+        b.tail_offset = self.tail_offset.copy()
         b.inherit_parent = self.inherit_parent
         b.inherit_weight = self.inherit_weight
         b.fixed_axis = self.fixed_axis
@@ -820,8 +820,13 @@ class SkeletonBuilder:
                 b.tail_offset = np.array([0.0, 0.0, -0.5])
 
     # ------------------------------------------------------------------ output
-    def to_pmx_bones(self) -> list[PMXBone]:
+    def to_pmx_bones(self, *, rebuild: bool = True) -> list[PMXBone]:
         result = [b.to_pmx() for b in self.bones]
+
+        # Rebuild display vectors only. The original lever arms stay in BoneBuild.
+        anchors = set()
+        if self.vrm is not None and hasattr(self.vrm, "nodes"):
+            anchors = self._display_tails(result, rebuild)
 
         # The ankle and its IK control share a pivot. Give the IK display tail
         # a distinct backward direction, following the reference model, so the
@@ -876,7 +881,7 @@ class SkeletonBuilder:
                 child_counts[b.parent] += 1
         for i, b in enumerate(self.bones):
             node = b.source_node
-            if (head_index < 0 or b.parent != head_index or node < 0 or node in humanoid_nodes
+            if (i in anchors or head_index < 0 or b.parent != head_index or node < 0 or node in humanoid_nodes
                     or child_counts[i] < 3 or b.flags & (F_TAIL_INDEX | F_IK | F_AXIS)):
                 continue
             axis = np.asarray(self.vrm.world[node][:3, 1], dtype=np.float64)
@@ -940,3 +945,178 @@ class SkeletonBuilder:
                     control.flags |= F_LOCAL_AXIS
                     control.local_axis_x = along
                     control.local_axis_z = normal
+
+    def _display_tails(self, bones: list[PMXBone], rebuild: bool):
+        v = self.vrm
+        human = {role: self.node_to_bone[node] for role, node in v.humanoid.items()
+                 if node in self.node_to_bone}
+        torso = [self.by_name.get("腰"), human.get("spine"), human.get("chest", self.by_name.get("上半身2")),
+                 human.get("upperChest"), human.get("neck"), human.get("head")]
+
+        mapped = set(human.values())
+        directed = set()
+        tips = {human[k] for k in ("jaw", "leftToes", "rightToes") if k in human}
+        eps = 1e-5 * self.scale if rebuild else 1e-4
+
+        def point_along(chain):
+            chain = [i for i in chain if i is not None]
+            # Walk back to include unmapped vertebrae and knuckles without
+            # walking through another limb. Parents precede their children.
+            if rebuild and chain:
+                path = [chain[0]]
+                for start, end in zip(chain, chain[1:]):
+                    intermediates = []
+                    child = end
+                    p = bones[child].parent
+                    while start < p < child and p not in mapped:
+                        intermediates.append(p)
+                        child, p = p, bones[p].parent
+                    if p == start:
+                        path.extend(reversed(intermediates))
+                    path.append(end)
+                chain = path
+            for n, i in enumerate(chain[:-1]):
+                b = bones[i]
+                if b.flags & (F_TAIL_INDEX | F_IK | F_AXIS):
+                    continue
+                for j in chain[n+1:]:
+                    delta = bones[j].position - b.position
+                    if np.linalg.norm(delta) > eps:
+                        b.tail_offset = delta
+                        directed.add(i)
+                        break
+
+        # A side branch can precede the next human bone in the glTF node list.
+        point_along(torso)
+        for prefix, jp in (("left", "左"), ("right", "右")):
+            point_along([human.get(prefix + part) for part in ("UpperLeg", "LowerLeg", "Foot", "Toes")])
+            point_along([self.by_name.get(jp + "肩P"), human.get(prefix + "Shoulder"),
+                         self.by_name.get(jp + "肩C"), human.get(prefix + "UpperArm"),
+                         self.by_name.get(jp + "腕捩"), human.get(prefix + "LowerArm"),
+                         self.by_name.get(jp + "手捩"), human.get(prefix + "Hand"),
+                         human.get(prefix + "MiddleProximal", self.by_name.get(jp + "ダミー"))])
+            if rebuild:
+                for finger in FINGER_MAP:
+                    chain = [human[prefix + key] for key in FINGER_SEG
+                             if key.startswith(finger) and prefix + key in human]
+                    if chain:
+                        point_along(chain)
+                        tips.add(chain[-1])
+
+        anchors = self._spring_anchors(bones, human)
+        for i in anchors:
+            bones[i].tail_offset = np.array([0., .006 * self.scale, 0.])
+        if rebuild:
+            self._branch_tails(bones, human, directed, tips, anchors)
+        elif "head" in human:
+            bones[human["head"]].tail_offset = np.array([0., .07 * self.scale, 0.])
+
+        return anchors
+
+    def _branch_tails(self, bones, human, directed, tips, anchors):
+        """Adapt Blender glTF's Fortune heuristic and VRM end-bone rules to PMX."""
+        children = [[] for _ in bones]
+        for i, b in enumerate(bones):
+            node = self.bones[i].source_node
+            if b.parent >= 0 and node >= 0 and "mesh" not in self.vrm.nodes[node]:
+                children[b.parent].append(i)
+
+        eps = 1e-5 * self.scale
+        head = human.get("head")
+        eyes = {human.get("leftEye"), human.get("rightEye"), self.by_name.get("両目")}
+        # reorder() puts parents first. Only inherit a reconstructed direction
+        # from a real link, never from a short anchor or an MMD control.
+        for i, b in enumerate(bones):
+            if i in directed or i in anchors or b.flags & (F_IK | F_TAIL_INDEX):
+                continue
+            src = self.bones[i]
+            if i not in eyes and (src.kind != "vrm" or "mesh" in self.vrm.nodes[src.source_node]):
+                continue
+            offsets = [bones[c].position - b.position for c in children[i] if c not in anchors]
+            offsets = [d for d in offsets if np.linalg.norm(d) > eps]
+            parent = b.parent
+            inherit = (parent >= 0 and self.bones[parent].kind == "vrm" and parent not in anchors)
+            prev = bones[parent].tail_offset if inherit else b.tail_offset
+            length = np.linalg.norm(prev)
+            if len(offsets) == 1:
+                tail = offsets[0]
+            elif i == head:
+                height = length if inherit and eps < length <= .2 * self.scale else .07 * self.scale
+                tail = np.array([0., height, 0.])
+            elif i in eyes:
+                tail = np.array([0., 0., -.03125 * self.scale])
+            elif i in tips and inherit and length > 2 * eps:
+                tail = prev * .5
+            elif offsets:
+                # Point at the centroid, stopping at the nearest joint's radius.
+                # Symmetric branches have no preferred direction.
+                mean = np.mean(offsets, axis=0)
+                norm = np.linalg.norm(mean)
+                if norm > eps:
+                    tail = mean * (min(np.linalg.norm(d) for d in offsets) / norm)
+                else:
+                    tail = prev if inherit else np.array([0., .006 * self.scale, 0.])
+            elif inherit and eps < length <= .1 * self.scale:
+                tail = prev
+            else:
+                # A distant accessory or scene node can be far from its parent.
+                # Keep a compact continuation instead of drawing a long spike.
+                tail = b.tail_offset
+                norm = np.linalg.norm(tail)
+                if norm > .05 * self.scale:
+                    tail = tail * (.05 * self.scale / norm)
+
+            # Snap close endpoints geometrically, without adding an indexed
+            # connection or changing IK, local axes, or the parent hierarchy.
+            for d in offsets:
+                if np.linalg.norm(tail - d) <= 1e-6 * self.scale:
+                    tail = d
+                    break
+            b.tail_offset = tail.copy()
+
+    def _spring_anchors(self, bones, human):
+        v = self.vrm
+        # VRM 0.x exports parenting but no Blender "Connected" flag. Find
+        # branch anchors above the actual spring chains. Exclude
+        # every ancestor of a human joint, including intermediate spine bones.
+        protected = set()
+        for i in human.values():
+            while i >= 0 and i not in protected:
+                protected.add(i)
+                i = bones[i].parent
+        weighted = set()
+        for mesh in v.meshes:
+            weighted.update(np.unique(mesh.joints[mesh.weights > 1e-6]))
+        roots = {self.node_to_bone[node] for group in v.spring_groups for node in group.bones
+                 if node in self.node_to_bone}
+        anchors = set()
+        for i in roots:
+            while i >= 0 and i not in protected and i not in anchors:
+                anchors.add(i)
+                i = bones[i].parent
+
+        compact = set()
+        for i, b in enumerate(bones):
+            node = self.bones[i].source_node
+            if node < 0 or i in protected:
+                continue
+            children = v.nodes[node].get("children", [])
+            if not children:
+                continue
+            is_root = "root" in b.name.lower() or "物理根" in b.name
+            named_anchor = is_root and b.parent in protected
+            if i not in anchors and not named_anchor:
+                continue
+            # A weighted hair/skirt hub can carry a fixed patch of vertices
+            # while anchoring several separate chains. No single child defines
+            # its display direction. Keep weighted strand segments intact.
+            branches = sum(self.node_to_bone.get(c) in anchors for c in children)
+            if node in weighted and branches < 2 and not (named_anchor and i not in roots):
+                continue
+            if i in roots and b.parent not in protected and len(children) == 1:
+                # An ordinary strand's first moving link still points down its chain.
+                continue
+            # A short nonzero offset avoids both a spurious line to a distant
+            # child and the degenerate local frame caused by a zero-length tail.
+            compact.add(i)
+        return compact

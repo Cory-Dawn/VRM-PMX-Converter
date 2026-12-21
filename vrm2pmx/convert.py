@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .batch import safe_name
 from .material import MaterialConverter, sort_materials
 from .morph import MorphConverter, PANEL_NAMES
 from .pmx import PMXModel, PMXVertex, write_pmx
@@ -32,6 +33,7 @@ class ConvertOptions:
     model_name: str = ""
     out_dir: str = ""
     overwrite: bool = True
+    auto_morphs: bool = True
 
 
 @dataclass
@@ -73,9 +75,13 @@ class Converter:
     # ------------------------------------------------------------------- main
     def convert(self, vrm_path: str, out_pmx: str | None = None) -> ConvertReport:
         t0 = time.time()
-        rep = self.report
-        rep.warnings = []
-        rep.errors = []
+        self.report = rep = ConvertReport()
+        if not np.isfinite(self.opt.scale) or self.opt.scale <= 0:
+            rep.errors.append("缩放倍数必须是大于 0 的有限数字。")
+            return rep
+        if not np.isfinite([self.opt.pose_angle_deg, self.opt.physics_strength, self.opt.physics_softness]).all():
+            rep.errors.append("手臂下摆角度和物理参数必须是有限数字。")
+            return rep
         try:
             vrm = VRM(vrm_path)
         except Exception as e:  # noqa: BLE001
@@ -133,11 +139,13 @@ class Converter:
             c.pmx.surface_count = surf_counts[i]
 
         # ---- bones
-        model.bones = skel.to_pmx_bones()
+        # Keep the historical display geometry for the "final" comparison preset.
+        legacy = self.opt.export_physics and self.opt.physics_preset == "final"
+        model.bones = skel.to_pmx_bones(rebuild=not legacy)
 
         # ---- morphs
         mc = MorphConverter(vrm, scale, name_to_pmx_mat, baker.vertex_rot)
-        mr = mc.convert()
+        mr = mc.convert(auto_morphs=self.opt.auto_morphs)
         model.morphs = mr.morphs
         rep.warnings.extend(mr.warnings)
 
@@ -178,6 +186,24 @@ class Converter:
 
         write_pmx(model, out_pmx)
 
+        if self.opt.auto_morphs:
+            audit_path = os.path.splitext(out_pmx)[0] + ".形态键核对.txt"
+            try:
+                with open(audit_path, "w", encoding="utf-8-sig") as f:
+                    f.write("网格与键索引从 0 开始。源位移为零的键无法单独产生动作。\n")
+                    f.write("网格\t键索引\t源形态键\tPMX 名称\tPMX 位移条目数\t处理结果\n")
+                    for mi, ti, source, idx, reason in sorted(mr.audit):
+                        mo = model.morphs[idx] if idx is not None else None
+                        fields = (mi, ti, source, mo.name if mo else "—",
+                                  len(mo.offsets) if mo else "—", reason)
+                        f.write("\t".join(" ".join(str(x).replace("\t", " ").splitlines())
+                                          for x in fields) + "\n")
+                    if not mr.audit:
+                        f.write("未发现网格形态键，请检查源 VRM 的导出设置。\n")
+                rep.warnings.append("形态键核对表：" + os.path.basename(audit_path))
+            except OSError as exc:
+                rep.warnings.append(f"无法写入形态键核对表：{exc}")
+
         rep.ok = True
         rep.out_pmx = out_pmx
         rep.vertices = len(model.vertices)
@@ -197,9 +223,7 @@ class Converter:
         贴图放在同级的 tex/ 里。这样多个模型转换到同一目录时不会互相覆盖贴图。
         """
         stem = os.path.splitext(os.path.basename(vrm_path))[0]
-        base = (model_name or stem).strip() or stem
-        # strip characters that are illegal in Windows paths
-        base = "".join(c for c in base if c not in '\\/:*?"<>|').strip() or stem
+        base = safe_name(model_name, stem)
         root = self.opt.out_dir or os.path.dirname(os.path.abspath(vrm_path))
         return os.path.join(root, base, base + ".pmx")
 
@@ -428,7 +452,7 @@ class Converter:
         fingers = [s + f + d for s in sides for f in ("親指", "人指", "中指", "薬指", "小指") for d in "０１２３"]
         frames = [
             {"name": "Root", "name_en": "Root", "special": 1, "items": pick(["操作中心", "全ての親"]) or [(0, 0)]},
-            {"name": "表情", "name_en": "Exp", "special": 1, "items": [(1, i) for i in range(len(model.morphs))]},
+            {"name": "表情", "name_en": "Exp", "special": 1, "items": [(1, i) for i, mo in enumerate(model.morphs) if mo.panel != 0]},
             {"name": "センター", "name_en": "Center", "special": 0, "items": pick(["センター", "グルーブ", "腰"])},
             {"name": "IK", "name_en": "IK", "special": 0,
              "items": pick([s + n for s in sides for n in ("足IK親", "足ＩＫ", "つま先ＩＫ")])},
